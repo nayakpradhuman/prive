@@ -420,7 +420,7 @@ export default function App() {
             </div>
 
             <div className="prive-footer">
-              prive — Rive file previewer · WebGL2 renderer · {new Date().getFullYear()}
+              Prive — Rive file previewer · WebGL2 renderer · {new Date().getFullYear()}
             </div>
           </>
         )}
