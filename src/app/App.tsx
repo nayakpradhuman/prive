@@ -191,7 +191,7 @@ export default function App() {
               <polygon points="5,3 19,12 5,21" fill="var(--acc-fg)" />
             </svg>
           </div>
-          <span className="nav-name">prive</span>
+          <span className="nav-name">Prive</span>
           {file && (
             <div className="nav-file" style={{ marginLeft: 4 }}>
               <span className="nav-dot" />
@@ -420,7 +420,7 @@ export default function App() {
             </div>
 
             <div className="prive-footer">
-              prive — Rive file previewer · WebGL2 renderer · {new Date().getFullYear()}
+              Prive — Rive file previewer · WebGL2 renderer · {new Date().getFullYear()}
             </div>
           </>
         )}
