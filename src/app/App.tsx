@@ -38,6 +38,7 @@ export default function App() {
   const [tab, setTab] = useState<AppTab>('preview');
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [playing, setPlaying] = useState(true);
+  const [resetKey, setResetKey] = useState(0);
   const [showShare, setShowShare] = useState(false);
   const [discOpen, setDiscOpen] = useState(false);
   const [sessionLoading, setSessionLoading] = useState(false);
@@ -134,8 +135,18 @@ export default function App() {
 
   const resetAnim = () => {
     if (!riveInstance) return;
-    riveInstance.reset({ autoPlay: true });
+    // reset() re-initialises the artboard from scratch and defaults everything
+    // it is not told about: without these it falls back to the file's default
+    // artboard, drops the state machine, does not autoplay, and — critically —
+    // loses the ViewModel binding, which leaves the data controls inert.
+    riveInstance.reset({
+      artboard: selectedArtboard || undefined,
+      stateMachines: selectedSM || undefined,
+      autoplay: true,
+      autoBind: true,
+    } as any);
     setPlaying(true);
+    setResetKey(k => k + 1);   // tell the controls to re-adopt the new binding
   };
 
   const downloadFile = () => {
@@ -373,6 +384,8 @@ export default function App() {
                           rive={riveInstance}
                           selectedArtboard={selectedArtboard}
                           selectedSM={selectedSM}
+                          playing={playing}
+                          resetKey={resetKey}
                           onArtboardChange={handleArtboardChange}
                           onSMChange={setSelectedSM}
                         />

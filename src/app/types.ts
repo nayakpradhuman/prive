@@ -33,6 +33,8 @@ export interface RiveFileInfo {
   eventsByArtboard: Record<string, RiveEventInfo[]>;
   textRunsByArtboard: Record<string, string[]>;
   viewModels: RiveViewModelInfo[];
+  /** Name of the ViewModel the selected artboard is bound to, '' if none. */
+  defaultViewModelName?: string;
 }
 
 export interface VoiceNote {

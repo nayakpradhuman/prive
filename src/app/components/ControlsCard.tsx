@@ -1,7 +1,11 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Rive, EventType } from '@rive-app/webgl2';
-import { RiveFileInfo, RiveViewModelInfo } from '../types';
+import { RiveFileInfo } from '../types';
 import { Select } from './Select';
+import {
+  DataProp, collectDataProps, propertyHandle, readHandle, writeHandle,
+  enumValues, isEditable, argbToHex,
+} from '../vmProps';
 
 interface FiredEvent {
   id: number;
@@ -35,9 +39,12 @@ function Section({ label, sub, children, defaultOpen = true }: { label: string; 
   );
 }
 
-function NumberRow({ name, value, onChange, disabled, step = 1 }: {
+function NumberRow({ name, value, onChange, disabled, step }: {
   name: string; value: number; onChange: (v: number) => void; disabled?: boolean; step?: number;
 }) {
+  // Whole numbers step by 1, fractional ones by 0.1 — stepping a font size in
+  // hundredths (the old fixed 0.01) was unusable.
+  const s = step ?? (Number.isInteger(value) ? 1 : 0.1);
   return (
     <div className="insp-row insp-row-num">
       <span className="insp-prop-name">{name}</span>
@@ -46,40 +53,56 @@ function NumberRow({ name, value, onChange, disabled, step = 1 }: {
         className="insp-num-field"
         type="number"
         value={value}
-        step={step}
+        step={s}
         disabled={disabled}
-        onChange={e => onChange(Number(e.target.value))}
+        onChange={e => {
+          const raw = e.target.value;
+          if (raw === '' || raw === '-') return;   // mid-edit, not a value yet
+          const n = Number(raw);
+          if (!Number.isNaN(n)) onChange(n);
+        }}
       />
-      <button className="insp-stepper" disabled={disabled} onClick={() => onChange(+(value - step).toFixed(6))}>−</button>
-      <button className="insp-stepper" disabled={disabled} onClick={() => onChange(+(value + step).toFixed(6))}>+</button>
+      <button className="insp-stepper" disabled={disabled} onClick={() => onChange(+(value - s).toFixed(6))}>−</button>
+      <button className="insp-stepper" disabled={disabled} onClick={() => onChange(+(value + s).toFixed(6))}>+</button>
     </div>
   );
 }
 
-function argbToHex(argb: number): string {
-  const u = argb >>> 0;
-  const r = (u >> 16) & 0xff;
-  const g = (u >> 8) & 0xff;
-  const b = u & 0xff;
-  return '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
+/** Nesting tree built from the flat, path-addressed property list. */
+interface VMNode { prop: DataProp; children: VMNode[] }
+
+function buildPropTree(props: DataProp[]): VMNode[] {
+  const byPath = new Map<string, VMNode>();
+  const roots: VMNode[] = [];
+  for (const prop of props) {
+    const node: VMNode = { prop, children: [] };
+    byPath.set(prop.path, node);
+    const cut = prop.path.lastIndexOf('/');
+    const parent = cut < 0 ? undefined : byPath.get(prop.path.slice(0, cut));
+    (parent ? parent.children : roots).push(node);
+  }
+  return roots;
 }
 
-function hexToRgb(hex: string): [number, number, number] {
-  return [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
-}
+/** '' for the file's default instance, otherwise a named instance. */
+const DEFAULT_INSTANCE = '';
 
 interface Props {
   info: RiveFileInfo;
   rive: Rive;
   selectedArtboard: string;
   selectedSM: string;
+  /** Whether the user has playback running — a paused preview needs a manual
+   *  one-frame nudge for data edits to become visible. */
+  playing: boolean;
+  /** Bumped whenever the artboard is re-initialised (Reset), so the data
+   *  controls re-adopt the freshly bound instance. */
+  resetKey?: number;
   onArtboardChange: (ab: string) => void;
   onSMChange: (sm: string) => void;
 }
 
-type ProbedProp = { name: string; type: string };
-
-export function ControlsCard({ info, rive, selectedArtboard, selectedSM, onArtboardChange, onSMChange }: Props) {
+export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing, resetKey = 0, onArtboardChange, onSMChange }: Props) {
   const [boolVals, setBoolVals] = useState<Record<string, boolean>>({});
   const [numVals, setNumVals] = useState<Record<string, number>>({});
   const [textVals, setTextVals] = useState<Record<string, string>>({});
@@ -87,14 +110,24 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, onArtbo
   const counterRef = useRef(0);
 
   // ── Data (ViewModel) state ───────────────────────────────────────
-  const [vmBindings, setVmBindings] = useState<Record<string, any>>({});
-  // Probed props: direct-only (nested props are filtered out)
-  const [vmProbedProps, setVmProbedProps] = useState<Record<string, ProbedProp[]>>({});
-  const [vmPropVals, setVmPropVals] = useState<Record<string, Record<string, any>>>({});
-  // Nested VM state: vmName → propName → ...
-  const [vmNestedVMIs, setVmNestedVMIs] = useState<Record<string, Record<string, any>>>({});
-  const [vmNestedProbedProps, setVmNestedProbedProps] = useState<Record<string, Record<string, ProbedProp[]>>>({});
-  const [vmNestedPropVals, setVmNestedPropVals] = useState<Record<string, Record<string, Record<string, any>>>>({});
+  // One instance is bound at a time — the one the artboard is actually reading
+  // from. Everything below is addressed by path off that root instance.
+  const [vmRoot, setVmRoot] = useState<any>(null);
+  const [vmName, setVmName] = useState('');
+  const [vmProps, setVmProps] = useState<DataProp[]>([]);
+  const [vmVals, setVmVals] = useState<Record<string, any>>({});
+  const [vmInstance, setVmInstance] = useState<string>(DEFAULT_INSTANCE);
+  // Resolved property wrappers, cached per path. Reusing them keeps the
+  // runtime's change callbacks registered and avoids reallocating per keystroke.
+  const handlesRef = useRef<Map<string, any>>(new Map());
+  // Characters we have seen in the file's own authored strings. Rive subsets
+  // embedded fonts to the glyphs used at design time, so anything outside this
+  // set is likely to render blank.
+  const glyphsRef = useRef<Set<string>>(new Set());
+  const nudgingRef = useRef(false);
+  // Read inside the nudge callback, which outlives the render that scheduled it.
+  const playingRef = useRef(playing);
+  playingRef.current = playing;
 
   const artboardSMs = info.stateMachinesByArtboard[selectedArtboard] ?? [];
   const animations = info.animationsByArtboard[selectedArtboard] ?? [];
@@ -107,12 +140,7 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, onArtbo
   useEffect(() => {
     setBoolVals({});
     setNumVals({});
-    setVmBindings({});
-    setVmProbedProps({});
-    setVmPropVals({});
-    setVmNestedVMIs({});
-    setVmNestedProbedProps({});
-    setVmNestedPropVals({});
+    setTextVals({});
     setFiredEvents([]);
   }, [rive]);
 
@@ -150,194 +178,157 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, onArtbo
   };
 
   // ── ViewModel binding ────────────────────────────────────────────
+  // The artboard's own instance is already bound (RiveCanvas passes
+  // autoBind: true), so there is nothing to "connect" — we adopt whatever the
+  // runtime bound and read through it. Binding a *fresh* instance instead, as
+  // this panel used to, silently detaches the values you edit from what the
+  // artboard renders.
 
-  // Try each typed accessor to discover a property's runtime type.
-  // Must be done at bind time because the static DataType enum from WASM
-  // is Emscripten-encoded and unreliable for string comparisons.
-  const probeType = (vmi: any, name: string): string => {
-    const checks: [string, () => any][] = [
-      ['trigger',   () => vmi.trigger(name)],
-      ['boolean',   () => vmi.boolean(name)],
-      ['number',    () => vmi.number(name)],
-      ['string',    () => vmi.string(name)],
-      ['color',     () => vmi.color(name)],
-      ['enumType',  () => vmi.enum(name)],
-      ['list',      () => vmi.list(name)],
-      ['viewModel', () => vmi.viewModel(name)],
-    ];
-    for (const [type, getter] of checks) {
-      try { if (getter() !== null) return type; } catch {}
+  /** Nudge one frame so an edit is visible even when playback is paused. */
+  const nudgeFrame = useCallback(() => {
+    if (playingRef.current) return;        // the running loop will pick it up
+    if (nudgingRef.current) return;
+    const r = rive as any;
+    try {
+      // A paused state machine never advances, so a new value never reaches the
+      // artboard and drawFrame() alone redraws the same thing. Advance one
+      // frame, then restore the paused state — unless the user hit Play while
+      // the nudge was in flight, in which case leave it playing.
+      nudgingRef.current = true;
+      r.play();
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        nudgingRef.current = false;
+        try { if (!playingRef.current) r.pause(); } catch {}
+      }));
+    } catch { nudgingRef.current = false; }
+  }, [rive]);
+
+  /** Take over an already-bound instance: enumerate, read, and subscribe. */
+  const adoptInstance = useCallback((root: any, seedGlyphs = false) => {
+    handlesRef.current.clear();
+    if (!root) {
+      setVmRoot(null); setVmName(''); setVmProps([]); setVmVals({});
+      return;
     }
-    return 'unknown';
-  };
 
-  // Find which ViewModel definition a nested VMI corresponds to by scoring
-  // how many of each VM def's property names probe as non-unknown.
-  // We use hit-rate (hits/total) so smaller VMs don't lose to larger ones.
-  const findMatchingVMDef = (nestedVmi: any): RiveViewModelInfo | null => {
-    let best: RiveViewModelInfo | null = null;
-    let bestRate = 0;
-    for (const vmDef of viewModels) {
-      if (vmDef.properties.length === 0) continue;
-      let hits = 0;
-      for (const p of vmDef.properties) {
-        try { if (probeType(nestedVmi, p.name) !== 'unknown') hits++; } catch {}
+    const props = collectDataProps(root);
+    const vals: Record<string, any> = {};
+
+    for (const p of props) {
+      if (p.type === 'viewModel') continue;
+      const handle = propertyHandle(root, p.path, p.type);
+      if (!handle) continue;
+      handlesRef.current.set(p.path, handle);
+      if (!isEditable(p.type)) continue;
+
+      const value = readHandle(handle, p.type);
+      if (value !== undefined) vals[p.path] = value;
+      // Only the instance the file ships bound tells us which glyphs got
+      // embedded — text on other instances is not necessarily in the subset.
+      if (seedGlyphs && p.type === 'string' && typeof value === 'string') {
+        for (const ch of value) glyphsRef.current.add(ch);
       }
-      const rate = hits / vmDef.properties.length;
-      if (rate > bestRate) { bestRate = rate; best = vmDef; }
+
+      // Reflect changes driven by the state machine back into the panel.
+      try {
+        handle.on(() => {
+          const next = readHandle(handle, p.type);
+          setVmVals(prev => (prev[p.path] === next ? prev : { ...prev, [p.path]: next }));
+        });
+      } catch {}
     }
-    return bestRate > 0 ? best : null;
-  };
 
-  const readInitialVal = (vmi: any, name: string, type: string): any => {
-    try {
-      if (type === 'string')   return vmi.string(name)?.value ?? '';
-      if (type === 'number')   return vmi.number(name)?.value ?? 0;
-      if (type === 'boolean')  return vmi.boolean(name)?.value ?? false;
-      if (type === 'color')    return vmi.color(name)?.value ?? 0xff000000;
-      if (type === 'enumType') return vmi.enum(name)?.value ?? '';
-    } catch {}
-    return undefined;
-  };
+    let name = '';
+    try { name = root.viewModelName ?? ''; } catch {}
 
-  const bindVM = (vm: RiveViewModelInfo, instName: string) => {
+    setVmRoot(root);
+    setVmName(name || info.defaultViewModelName || viewModels[0]?.name || '');
+    setVmProps(props);
+    setVmVals(vals);
+  }, [info.defaultViewModelName, viewModels]);
+
+  // Adopt the auto-bound instance whenever the Rive instance changes (new file,
+  // artboard, or state machine).
+  useEffect(() => {
+    glyphsRef.current = new Set();
+    // Text runs authored on the artboard contribute glyphs to the same subset.
+    for (const runName of textRuns) {
+      try {
+        const v = (rive as any).getTextRunValue?.(runName, selectedArtboard || undefined);
+        if (typeof v === 'string') for (const ch of v) glyphsRef.current.add(ch);
+      } catch {}
+    }
+    setVmInstance(DEFAULT_INSTANCE);
+    let root: any = null;
+    try { root = (rive as any).viewModelInstance ?? null; } catch {}
+    adoptInstance(root, true);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rive, resetKey, adoptInstance]);
+
+  /** Switch which named instance drives the artboard (e.g. Hindi ⇄ English). */
+  const selectInstance = (instanceName: string) => {
+    const target = vmName || info.defaultViewModelName || viewModels[0]?.name;
+    if (!target) return;
     try {
-      const vmObj = (rive as any).viewModelByName(vm.name);
+      const vmObj = (rive as any).viewModelByName(target);
       if (!vmObj) return;
-      const vmi = instName ? vmObj.instanceByName(instName) : vmObj.defaultInstance();
-      if (!vmi) return;
-      (rive as any).bindViewModelInstance(vmi);
-      setVmBindings(prev => ({ ...prev, [vm.name]: vmi }));
-
-      const nestedVMIs: Record<string, any> = {};
-      const nestedProbedProps: Record<string, ProbedProp[]> = {};
-      const nestedVals: Record<string, Record<string, any>> = {};
-      // Collect all property names that belong to nested VMs so we can
-      // filter them out of the parent's flat list.
-      const nestedPropNames = new Set<string>();
-
-      // First pass: probe all properties listed for this VM
-      const allProbed: ProbedProp[] = [];
-      for (const p of vm.properties) {
-        const type = probeType(vmi, p.name);
-        if (type === 'unknown') continue;
-        allProbed.push({ name: p.name, type });
-
-        if (type === 'viewModel') {
-          try {
-            const nestedVmi = vmi.viewModel(p.name);
-            if (!nestedVmi) continue;
-            const matchedDef = findMatchingVMDef(nestedVmi);
-            if (!matchedDef) continue;
-
-            nestedVMIs[p.name] = nestedVmi;
-            const nProbed: ProbedProp[] = [];
-            const nVals: Record<string, any> = {};
-
-            for (const np of matchedDef.properties) {
-              const nType = probeType(nestedVmi, np.name);
-              if (nType === 'unknown') continue;
-              nProbed.push({ name: np.name, type: nType });
-              nestedPropNames.add(np.name);
-              const initVal = readInitialVal(nestedVmi, np.name, nType);
-              if (initVal !== undefined) nVals[np.name] = initVal;
-            }
-            nestedProbedProps[p.name] = nProbed;
-            nestedVals[p.name] = nVals;
-          } catch {}
-        }
-      }
-
-      // Second pass: build direct-only prop list.
-      // Keep viewModel-typed props (they become sub-sections) and any prop
-      // whose name is NOT claimed by a nested VM.
-      const directProbed = allProbed.filter(
-        p => p.type === 'viewModel' || !nestedPropNames.has(p.name),
-      );
-
-      const vals: Record<string, any> = {};
-      for (const p of directProbed) {
-        if (p.type === 'viewModel') continue;
-        const initVal = readInitialVal(vmi, p.name, p.type);
-        if (initVal !== undefined) vals[p.name] = initVal;
-      }
-
-      setVmProbedProps(prev => ({ ...prev, [vm.name]: directProbed }));
-      setVmPropVals(prev => ({ ...prev, [vm.name]: vals }));
-      setVmNestedVMIs(prev => ({ ...prev, [vm.name]: nestedVMIs }));
-      setVmNestedProbedProps(prev => ({ ...prev, [vm.name]: nestedProbedProps }));
-      setVmNestedPropVals(prev => ({ ...prev, [vm.name]: nestedVals }));
+      const next = instanceName ? vmObj.instanceByName(instanceName) : vmObj.defaultInstance();
+      if (!next) return;
+      (rive as any).bindViewModelInstance(next);
+      setVmInstance(instanceName);
+      adoptInstance(next);
+      nudgeFrame();
     } catch {}
   };
 
-  const setVMProp = (vmName: string, propName: string, dataType: string, value: any) => {
-    setVmPropVals(prev => ({ ...prev, [vmName]: { ...(prev[vmName] ?? {}), [propName]: value } }));
-    const vmi = vmBindings[vmName];
-    if (!vmi) return;
-    try {
-      if (dataType === 'string')  { const p = vmi.string(propName); if (p) p.value = value; }
-      if (dataType === 'number' || dataType === 'integer') { const p = vmi.number(propName); if (p) p.value = Number(value); }
-      if (dataType === 'boolean') { const p = vmi.boolean(propName); if (p) p.value = value; }
-      if (dataType === 'color') {
-        const p = vmi.color(propName);
-        if (p) { const [r, g, b] = hexToRgb(value); p.rgb(r, g, b); }
-      }
-      if (dataType === 'enumType') { const p = vmi.enum(propName); if (p) p.value = value; }
-    } catch {}
+  const setVMValue = (prop: DataProp, value: any) => {
+    setVmVals(prev => ({ ...prev, [prop.path]: value }));
+    let handle = handlesRef.current.get(prop.path);
+    if (!handle) {
+      handle = propertyHandle(vmRoot, prop.path, prop.type);
+      if (handle) handlesRef.current.set(prop.path, handle);
+    }
+    if (!handle) return;
+    writeHandle(handle, prop.type, value);
+    nudgeFrame();
   };
 
-  const fireVMTrigger = (vmName: string, propName: string) => {
-    const vmi = vmBindings[vmName];
-    if (!vmi) return;
-    try { vmi.trigger(propName)?.trigger(); } catch {}
+  const fireVMTrigger = (prop: DataProp) => {
+    let handle = handlesRef.current.get(prop.path);
+    if (!handle) {
+      handle = propertyHandle(vmRoot, prop.path, 'trigger');
+      if (handle) handlesRef.current.set(prop.path, handle);
+    }
+    try { handle?.trigger(); } catch {}
+    nudgeFrame();
   };
 
-  const setNestedVMProp = (vmName: string, nestedKey: string, propName: string, dataType: string, value: any) => {
-    setVmNestedPropVals(prev => ({
-      ...prev,
-      [vmName]: {
-        ...(prev[vmName] ?? {}),
-        [nestedKey]: { ...(prev[vmName]?.[nestedKey] ?? {}), [propName]: value },
-      },
-    }));
-    const nestedVmi = vmNestedVMIs[vmName]?.[nestedKey];
-    if (!nestedVmi) return;
-    try {
-      if (dataType === 'string')  { const p = nestedVmi.string(propName); if (p) p.value = value; }
-      if (dataType === 'number' || dataType === 'integer') { const p = nestedVmi.number(propName); if (p) p.value = Number(value); }
-      if (dataType === 'boolean') { const p = nestedVmi.boolean(propName); if (p) p.value = value; }
-      if (dataType === 'color') {
-        const p = nestedVmi.color(propName);
-        if (p) { const [r, g, b] = hexToRgb(value); p.rgb(r, g, b); }
-      }
-      if (dataType === 'enumType') { const p = nestedVmi.enum(propName); if (p) p.value = value; }
-    } catch {}
-  };
-
-  const fireNestedVMTrigger = (vmName: string, nestedKey: string, propName: string) => {
-    const nestedVmi = vmNestedVMIs[vmName]?.[nestedKey];
-    if (!nestedVmi) return;
-    try { nestedVmi.trigger(propName)?.trigger(); } catch {}
-  };
-
-  const getEnumValues = (vmi: any, propName: string): string[] => {
-    try { return vmi?.enum(propName)?.values ?? []; } catch { return []; }
+  /**
+   * Characters that were not in the file's authored text. Rive subsets embedded
+   * fonts down to the glyphs used at design time, so these usually render as
+   * nothing — the single most confusing failure when editing bound text.
+   */
+  const unknownGlyphs = (value: string): string[] => {
+    const known = glyphsRef.current;
+    if (known.size === 0 || !value) return [];
+    const out: string[] = [];
+    for (const ch of new Set(value)) {
+      if (ch.trim() === '' || known.has(ch)) continue;
+      out.push(ch);
+    }
+    return out;
   };
 
   // ── Prop editor renderers ─────────────────────────────────────────
 
-  const renderPropRow = (
-    prop: ProbedProp,
-    val: any,
-    onSet: (v: any) => void,
-    onFire: () => void,
-    enumVmi: any,
-  ) => {
-    const { name, type } = prop;
+  const renderPropRow = (prop: DataProp) => {
+    const { path, name, type } = prop;
+    const val = vmVals[path];
+    const onSet = (v: any) => setVMValue(prop, v);
 
     if (type === 'trigger') {
       return (
-        <div key={name} className="insp-row" onClick={onFire} style={{ cursor: 'pointer' }}>
+        <div key={path} className="insp-row" onClick={() => fireVMTrigger(prop)} style={{ cursor: 'pointer' }}>
           <span className="insp-prop-name">{name}</span>
           <span className="insp-type-label insp-type-trigger">trigger</span>
         </div>
@@ -346,7 +337,7 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, onArtbo
     if (type === 'boolean') {
       const on = val ?? false;
       return (
-        <div key={name} className="insp-row">
+        <div key={path} className="insp-row">
           <span className="insp-prop-name">{name}</span>
           <Toggle on={on} onToggle={() => onSet(!on)} />
         </div>
@@ -354,27 +345,44 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, onArtbo
     }
     if (type === 'number' || type === 'integer') {
       return (
-        <NumberRow key={name} name={name} value={val ?? 0} step={type === 'integer' ? 1 : 0.01} onChange={onSet} />
+        <NumberRow
+          key={path}
+          name={name}
+          value={val ?? 0}
+          step={type === 'integer' ? 1 : undefined}
+          onChange={onSet}
+        />
       );
     }
     if (type === 'string') {
+      const missing = unknownGlyphs(val ?? '');
       return (
-        <div key={name} className="insp-row insp-row-text">
-          <span className="insp-prop-name">{name}</span>
-          <input
-            className="insp-text-input"
-            type="text"
-            value={val ?? ''}
-            placeholder="value…"
-            onChange={e => onSet(e.target.value)}
-          />
+        <div key={path}>
+          <div className="insp-row insp-row-text">
+            <span className="insp-prop-name">{name}</span>
+            <input
+              className="insp-text-input"
+              type="text"
+              value={val ?? ''}
+              placeholder="value…"
+              onChange={e => onSet(e.target.value)}
+            />
+          </div>
+          {missing.length > 0 && (
+            <div className="insp-glyph-warn">
+              {`${missing.slice(0, 10).join(' ')}${missing.length > 10 ? ' …' : ''} — `}
+              {missing.length > 10 ? `${missing.length} characters are ` : ''}
+              not in this file's embedded font, so this text will likely render blank.
+              Rive only embeds the glyphs used at design time — add them to the text in Rive and re-export.
+            </div>
+          )}
         </div>
       );
     }
     if (type === 'color') {
       const hex = argbToHex(val ?? 0xff000000);
       return (
-        <div key={name} className="insp-row">
+        <div key={path} className="insp-row">
           <span className="insp-prop-name">{name}</span>
           <div className="data-color-wrap">
             <input type="color" className="data-color-input" value={hex} onChange={e => onSet(e.target.value)} />
@@ -384,10 +392,10 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, onArtbo
       );
     }
     if (type === 'enumType') {
-      const enumVals = getEnumValues(enumVmi, name);
+      const enumVals = enumValues(handlesRef.current.get(path));
       const cur = val ?? '';
       return (
-        <div key={name} className="insp-row">
+        <div key={path} className="insp-row">
           <span className="insp-prop-name">{name}</span>
           <select className="data-enum-select" value={cur} onChange={e => onSet(e.target.value)}>
             {enumVals.length === 0 && <option value={cur}>{cur || '—'}</option>}
@@ -398,12 +406,36 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, onArtbo
     }
     // list / image / artboard / unknown — readonly
     return (
-      <div key={name} className="insp-row">
+      <div key={path} className="insp-row">
         <span className="insp-prop-name">{name}</span>
         <span className="insp-type-label">{type}</span>
       </div>
     );
   };
+
+  /** Leaves first, then each nested ViewModel as its own collapsible group. */
+  const renderPropNodes = (nodes: VMNode[]): React.ReactNode => {
+    const leaves = nodes.filter(n => n.prop.type !== 'viewModel');
+    const groups = nodes.filter(n => n.prop.type === 'viewModel');
+    return (
+      <>
+        {leaves.length > 0 && (
+          <div className="insp-prop-list">{leaves.map(n => renderPropRow(n.prop))}</div>
+        )}
+        {groups.map(n => (
+          <Section key={n.prop.path} label={n.prop.name} defaultOpen>
+            {n.children.length > 0
+              ? renderPropNodes(n.children)
+              : <span className="empty-label" style={{ padding: '4px 14px', display: 'block' }}>No editable properties.</span>}
+          </Section>
+        ))}
+      </>
+    );
+  };
+
+  // Named instances of the ViewModel currently driving the artboard.
+  const activeVMInstanceNames =
+    viewModels.find(vm => vm.name === vmName)?.instanceNames ?? [];
 
   const bools = inputs.filter(i => i.type === 'boolean');
   const nums = inputs.filter(i => i.type === 'number');
@@ -517,81 +549,40 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, onArtbo
           </Section>
         )}
 
-        {/* ── ViewModels (Data) ── */}
-        {viewModels.map(vm => {
-          const vmi = vmBindings[vm.name];
-          const isBound = !!vmi;
-          const probedProps = vmProbedProps[vm.name] ?? [];
-          const directProps = probedProps.filter(p => p.type !== 'viewModel');
-          const nestedVMProps = probedProps.filter(p => p.type === 'viewModel');
-          const vals = vmPropVals[vm.name] ?? {};
-
-          return (
-            <Section key={vm.name} label="data" sub={vm.name}>
-              {/* Instance selector + bind */}
-              {!isBound && (
-                <div style={{ padding: '6px 14px 8px', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {vm.instanceNames.length > 0 && (
-                    <div className="artboard-chips">
-                      {vm.instanceNames.map(n => (
-                        <button key={n} className="ab-chip" onClick={() => bindVM(vm, n)}>{n}</button>
-                      ))}
-                    </div>
-                  )}
-                  <button className="data-bind-btn" onClick={() => bindVM(vm, '')}>
-                    Bind {vm.instanceNames.length > 0 ? 'default' : 'instance'}
+        {/* ── Data (ViewModel) ── */}
+        {vmRoot && (
+          <Section label="data" sub={vmName}>
+            {/* Instance switcher — stays available so you can flip between
+                instances (e.g. Hindi ⇄ English) as often as you like. */}
+            {activeVMInstanceNames.length > 0 && (
+              <div style={{ padding: '6px 14px 8px' }}>
+                <div className="artboard-chips">
+                  <button
+                    className="ab-chip"
+                    data-on={vmInstance === DEFAULT_INSTANCE ? '1' : '0'}
+                    onClick={() => selectInstance(DEFAULT_INSTANCE)}
+                  >
+                    Default
                   </button>
+                  {activeVMInstanceNames.map(n => (
+                    <button
+                      key={n}
+                      className="ab-chip"
+                      data-on={vmInstance === n ? '1' : '0'}
+                      onClick={() => selectInstance(n)}
+                    >
+                      {n}
+                    </button>
+                  ))}
                 </div>
-              )}
+              </div>
+            )}
 
-              {isBound && (
-                <>
-                  {/* Direct (non-nested) props */}
-                  {directProps.length > 0 && (
-                    <div className="insp-prop-list">
-                      {directProps.map(prop =>
-                        renderPropRow(
-                          prop,
-                          vals[prop.name],
-                          v => setVMProp(vm.name, prop.name, prop.type, v),
-                          () => fireVMTrigger(vm.name, prop.name),
-                          vmi,
-                        ),
-                      )}
-                    </div>
-                  )}
-
-                  {/* Nested ViewModel sub-sections */}
-                  {nestedVMProps.map(prop => {
-                    const nestedVmi = vmNestedVMIs[vm.name]?.[prop.name];
-                    const nestedProps = vmNestedProbedProps[vm.name]?.[prop.name] ?? [];
-                    const nestedVals = vmNestedPropVals[vm.name]?.[prop.name] ?? {};
-
-                    return (
-                      <Section key={prop.name} label={prop.name} defaultOpen={true}>
-                        {nestedProps.length > 0 ? (
-                          <div className="insp-prop-list">
-                            {nestedProps.map(np =>
-                              renderPropRow(
-                                np,
-                                nestedVals[np.name],
-                                v => setNestedVMProp(vm.name, prop.name, np.name, np.type, v),
-                                () => fireNestedVMTrigger(vm.name, prop.name, np.name),
-                                nestedVmi,
-                              ),
-                            )}
-                          </div>
-                        ) : (
-                          <span className="empty-label" style={{ padding: '4px 14px', display: 'block' }}>No editable properties.</span>
-                        )}
-                      </Section>
-                    );
-                  })}
-                </>
-              )}
-            </Section>
-          );
-        })}
+            {vmProps.length > 0
+              ? renderPropNodes(buildPropTree(vmProps))
+              : <span className="empty-label" style={{ padding: '6px 14px', display: 'block' }}>No properties on "{vmName}".</span>}
+          </Section>
+        )}
 
         {/* ── Events ── */}
         <Section label="Events" defaultOpen={false}>
@@ -636,7 +627,7 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, onArtbo
         </Section>
 
         {/* Empty state */}
-        {artboardSMs.length === 0 && animations.length === 0 && textRuns.length === 0 && viewModels.length === 0 && (
+        {artboardSMs.length === 0 && animations.length === 0 && textRuns.length === 0 && !vmRoot && (
           <span className="empty-label" style={{ padding: '16px 14px', display: 'block' }}>Nothing to control in this artboard.</span>
         )}
       </div>
