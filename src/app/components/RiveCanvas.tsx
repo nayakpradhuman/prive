@@ -1,6 +1,7 @@
 import { useEffect, useRef, useCallback, useState } from 'react';
 import { Rive, StateMachineInputType, EventType, Layout, Fit, Alignment } from '@rive-app/webgl2';
 import { RiveFileInfo, RiveInputInfo, RiveEventInfo, RiveViewModelInfo } from '../types';
+import { normalizeDataType } from '../vmProps';
 
 const ALIGN_MAP: Record<string, Alignment> = {
   tl: Alignment.TopLeft,    tc: Alignment.TopCenter,    tr: Alignment.TopRight,
@@ -54,6 +55,10 @@ export function RiveCanvas({ buffer, artboard, stateMachine, align = 'mc', fit =
       // "not found, falling back" warning from the Rive runtime.
       stateMachines: stateMachine || undefined,
       autoplay: true,
+      // Bind the artboard's own default ViewModel instance from the first frame.
+      // Without this nothing is bound, so data-bound text/values render from
+      // whatever was baked in at design time and edits have nowhere to land.
+      autoBind: true,
       onLoad: () => {
         setIsLoading(false);
 
@@ -100,46 +105,31 @@ export function RiveCanvas({ buffer, artboard, stateMachine, align = 'mc', fit =
           }
         }
 
-        // Extract ViewModels (data binding — replaces inputs in future)
-        // ViewModel.properties returns raw WASM enum objects for `type`; probe
-        // by name below to get reliable string type names (done at bind time in
-        // ControlsCard). Here we only record property names for code generation.
+        // Extract ViewModels (data binding). `type` is a DataType string on
+        // current runtimes and an Emscripten enum object on older ones, so it
+        // goes through normalizeDataType.
         const viewModels: RiveViewModelInfo[] = [];
         const vmCount = r.viewModelCount ?? 0;
         for (let vi = 0; vi < vmCount; vi++) {
           const vm = r.viewModelByIndex(vi);
           if (!vm) continue;
-          // Resolve raw WASM DataType enum → string name.
-          // The type field may be an Emscripten enum object or a string depending
-          // on the runtime version. We normalise via all known approaches.
-          const DTYPE_NUMERIC: Record<number, string> = {
-            0:'none',1:'string',2:'number',3:'boolean',
-            4:'color',5:'list',6:'enumType',7:'trigger',
-            8:'viewModel',9:'integer',10:'listIndex',11:'image',12:'artboard',
-          };
-          const KNOWN_STRINGS = new Set(Object.values(DTYPE_NUMERIC));
-          const resolveType = (raw: any): string => {
-            if (typeof raw === 'string' && KNOWN_STRINGS.has(raw)) return raw;
-            if (typeof raw === 'number') return DTYPE_NUMERIC[raw] ?? 'unknown';
-            if (raw && typeof raw === 'object') {
-              if (typeof raw.value === 'number') return DTYPE_NUMERIC[raw.value] ?? 'unknown';
-              const s = String(raw);
-              if (KNOWN_STRINGS.has(s)) return s;
-            }
-            return 'unknown';
-          };
           viewModels.push({
             name: vm.name,
             instanceCount: vm.instanceCount ?? 0,
             instanceNames: (vm as any).instanceNames ?? [],
             properties: ((vm as any).properties ?? []).map((p: any) => ({
               name: p.name,
-              dataType: resolveType(p.type),
+              dataType: normalizeDataType(p.type),
             })),
           });
         }
 
-        onInfoExtracted({ artboards, stateMachinesByArtboard, animationsByArtboard, inputsByStateMachine, eventsByArtboard, textRunsByArtboard, viewModels });
+        // Which ViewModel this artboard is actually driven by — a file can hold
+        // several, and only this one is bound by autoBind.
+        let defaultViewModelName = '';
+        try { defaultViewModelName = (r as any).defaultViewModel()?.name ?? ''; } catch {}
+
+        onInfoExtracted({ artboards, stateMachinesByArtboard, animationsByArtboard, inputsByStateMachine, eventsByArtboard, textRunsByArtboard, viewModels, defaultViewModelName });
         onRiveReady(r);
         r.resizeDrawingSurfaceToCanvas();
       },

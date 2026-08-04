@@ -262,6 +262,15 @@ button { font-family:inherit; cursor:pointer; }
 .insp-text-input:focus { border-bottom-color:var(--acc); }
 .insp-text-input::placeholder { color:var(--fg-3); font-style:italic; }
 
+/* Warning shown when typed characters are outside the file's embedded font
+   subset — Rive only embeds the glyphs used at design time. */
+.insp-glyph-warn {
+  margin:-2px 14px 6px; padding:5px 7px;
+  background:color-mix(in srgb, #f0a020 12%, transparent);
+  border-left:2px solid #f0a020; border-radius:0 3px 3px 0;
+  font-size:10.5px; line-height:1.45; color:var(--fg-2);
+}
+
 /* Tabs (kept for backwards compat, unused now) */
 .ctrl-tabs { display:none; }
 .ctrl-tab { display:none; }
