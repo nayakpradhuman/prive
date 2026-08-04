@@ -120,10 +120,6 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing
   // Resolved property wrappers, cached per path. Reusing them keeps the
   // runtime's change callbacks registered and avoids reallocating per keystroke.
   const handlesRef = useRef<Map<string, any>>(new Map());
-  // Characters we have seen in the file's own authored strings. Rive subsets
-  // embedded fonts to the glyphs used at design time, so anything outside this
-  // set is likely to render blank.
-  const glyphsRef = useRef<Set<string>>(new Set());
   const nudgingRef = useRef(false);
   // Read inside the nudge callback, which outlives the render that scheduled it.
   const playingRef = useRef(playing);
@@ -204,7 +200,7 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing
   }, [rive]);
 
   /** Take over an already-bound instance: enumerate, read, and subscribe. */
-  const adoptInstance = useCallback((root: any, seedGlyphs = false) => {
+  const adoptInstance = useCallback((root: any) => {
     handlesRef.current.clear();
     if (!root) {
       setVmRoot(null); setVmName(''); setVmProps([]); setVmVals({});
@@ -223,11 +219,6 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing
 
       const value = readHandle(handle, p.type);
       if (value !== undefined) vals[p.path] = value;
-      // Only the instance the file ships bound tells us which glyphs got
-      // embedded — text on other instances is not necessarily in the subset.
-      if (seedGlyphs && p.type === 'string' && typeof value === 'string') {
-        for (const ch of value) glyphsRef.current.add(ch);
-      }
 
       // Reflect changes driven by the state machine back into the panel.
       try {
@@ -250,19 +241,10 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing
   // Adopt the auto-bound instance whenever the Rive instance changes (new file,
   // artboard, or state machine).
   useEffect(() => {
-    glyphsRef.current = new Set();
-    // Text runs authored on the artboard contribute glyphs to the same subset.
-    for (const runName of textRuns) {
-      try {
-        const v = (rive as any).getTextRunValue?.(runName, selectedArtboard || undefined);
-        if (typeof v === 'string') for (const ch of v) glyphsRef.current.add(ch);
-      } catch {}
-    }
     setVmInstance(DEFAULT_INSTANCE);
     let root: any = null;
     try { root = (rive as any).viewModelInstance ?? null; } catch {}
-    adoptInstance(root, true);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    adoptInstance(root);
   }, [rive, resetKey, adoptInstance]);
 
   /** Switch which named instance drives the artboard (e.g. Hindi ⇄ English). */
@@ -303,22 +285,6 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing
     nudgeFrame();
   };
 
-  /**
-   * Characters that were not in the file's authored text. Rive subsets embedded
-   * fonts down to the glyphs used at design time, so these usually render as
-   * nothing — the single most confusing failure when editing bound text.
-   */
-  const unknownGlyphs = (value: string): string[] => {
-    const known = glyphsRef.current;
-    if (known.size === 0 || !value) return [];
-    const out: string[] = [];
-    for (const ch of new Set(value)) {
-      if (ch.trim() === '' || known.has(ch)) continue;
-      out.push(ch);
-    }
-    return out;
-  };
-
   // ── Prop editor renderers ─────────────────────────────────────────
 
   const renderPropRow = (prop: DataProp) => {
@@ -355,27 +321,16 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing
       );
     }
     if (type === 'string') {
-      const missing = unknownGlyphs(val ?? '');
       return (
-        <div key={path}>
-          <div className="insp-row insp-row-text">
-            <span className="insp-prop-name">{name}</span>
-            <input
-              className="insp-text-input"
-              type="text"
-              value={val ?? ''}
-              placeholder="value…"
-              onChange={e => onSet(e.target.value)}
-            />
-          </div>
-          {missing.length > 0 && (
-            <div className="insp-glyph-warn">
-              {`${missing.slice(0, 10).join(' ')}${missing.length > 10 ? ' …' : ''} — `}
-              {missing.length > 10 ? `${missing.length} characters are ` : ''}
-              not in this file's embedded font, so this text will likely render blank.
-              Rive only embeds the glyphs used at design time — add them to the text in Rive and re-export.
-            </div>
-          )}
+        <div key={path} className="insp-row insp-row-text">
+          <span className="insp-prop-name">{name}</span>
+          <input
+            className="insp-text-input"
+            type="text"
+            value={val ?? ''}
+            placeholder="value…"
+            onChange={e => onSet(e.target.value)}
+          />
         </div>
       );
     }
