@@ -3,7 +3,23 @@ import { RiveFileInfo, DiscussionThread, CodeFramework, RiveViewModelInfo } from
 import { Align, RiveFit } from '../types';
 import { Select } from './Select';
 
-const ALIGN_MAP: Record<Align, string> = {
+// The JS runtimes (@rive-app/webgl2, react-webgl2, react-native) expose Fit and
+// Alignment as PascalCase enum members — `Fit.Contain`, `Alignment.TopLeft`.
+// The lowercase spellings are the enum *values*, not members, so emitting them
+// yields `undefined`: a TypeScript compile error, and silently the wrong fit at
+// runtime (Layout falls back to Contain).
+const JS_ALIGN_MAP: Record<Align, string> = {
+  tl: 'Alignment.TopLeft',    tc: 'Alignment.TopCenter',    tr: 'Alignment.TopRight',
+  ml: 'Alignment.CenterLeft', mc: 'Alignment.Center',       mr: 'Alignment.CenterRight',
+  bl: 'Alignment.BottomLeft', bc: 'Alignment.BottomCenter', br: 'Alignment.BottomRight',
+};
+const JS_FIT_MAP: Record<RiveFit, string> = {
+  contain: 'Fit.Contain', cover: 'Fit.Cover', fill: 'Fit.Fill',
+  fitWidth: 'Fit.FitWidth', fitHeight: 'Fit.FitHeight', none: 'Fit.None',
+};
+
+// Flutter's own Alignment/BoxFit classes are lowerCamelCase — correct as-is.
+const FLUTTER_ALIGN_MAP: Record<Align, string> = {
   tl: 'Alignment.topLeft',    tc: 'Alignment.topCenter',    tr: 'Alignment.topRight',
   ml: 'Alignment.centerLeft', mc: 'Alignment.center',       mr: 'Alignment.centerRight',
   bl: 'Alignment.bottomLeft', bc: 'Alignment.bottomCenter', br: 'Alignment.bottomRight',
@@ -11,6 +27,11 @@ const ALIGN_MAP: Record<Align, string> = {
 const FLUTTER_FIT_MAP: Record<RiveFit, string> = {
   contain: 'BoxFit.contain', cover: 'BoxFit.cover', fill: 'BoxFit.fill',
   fitWidth: 'BoxFit.fitWidth', fitHeight: 'BoxFit.fitHeight', none: 'BoxFit.none',
+};
+// rive-android's Fit enum is SCREAMING_SNAKE_CASE — `FIT_WIDTH`, not `FITWIDTH`.
+const KOTLIN_FIT_MAP: Record<RiveFit, string> = {
+  contain: 'CONTAIN', cover: 'COVER', fill: 'FILL',
+  fitWidth: 'FIT_WIDTH', fitHeight: 'FIT_HEIGHT', none: 'NONE',
 };
 const SWIFT_ALIGN_MAP: Record<Align, string> = {
   tl: 'topLeft', tc: 'topCenter', tr: 'topRight',
@@ -62,6 +83,73 @@ function vmPropJS(prop: { name: string; dataType: string }, prefix = 'vmi') {
     case 'list':     return `// ${prefix}.list('${n}').addInstance(itemInstance);`;
     default:         return `// ${prefix} — '${n}' (${prop.dataType})`;
   }
+}
+
+/** JS accessor method for a data type, or null if it has no simple handle. */
+function jsAccessor(dataType: string): string | null {
+  switch (dataType) {
+    case 'number': case 'integer': return 'number';
+    case 'boolean':  return 'boolean';
+    case 'string':   return 'string';
+    case 'trigger':  return 'trigger';
+    case 'color':    return 'color';
+    case 'enumType': return 'enum';
+    default:         return null;
+  }
+}
+
+/** Example mutation for a handle already resolved into a named const. */
+function jsHandleExample(name: string, dataType: string): string {
+  switch (dataType) {
+    case 'number': case 'integer': return `${name}.value = 0;`;
+    case 'boolean':  return `${name}.value = true;`;
+    case 'string':   return `${name}.value = 'your text';`;
+    case 'trigger':  return `${name}.trigger();`;
+    case 'color':    return `${name}.rgb(255, 0, 0);`;
+    case 'enumType': return `${name}.value = 'EnumValue';`;
+    default:         return `// ${name} — ${dataType}`;
+  }
+}
+
+/**
+ * Data-binding block for the JS runtimes.
+ *
+ * Uses the instance the runtime bound via `autoBind: true` and only swaps to a
+ * named instance when the file actually has one. Resolving a fresh
+ * `viewModelByName(...).defaultInstance()` and binding that instead — which this
+ * generator used to emit — hands you an instance detached from the values the
+ * artboard was authored with.
+ */
+function vmBlockJS(
+  vms: RiveViewModelInfo[], indent: string, riveVar: string, declare: 'const' | 'var',
+): string {
+  const pad = indent;
+  const out: string[] = [];
+  for (const vm of vms) {
+    out.push(`${pad}// ViewModel '${vm.name}' — already bound by autoBind: true`);
+    if (vm.instanceNames.length > 0) {
+      out.push(`${pad}// Named instances: ${vm.instanceNames.map(n => `'${n}'`).join(', ')}. To switch:`);
+      out.push(`${pad}//   ${declare} alt = ${riveVar}.viewModelByName('${vm.name}')?.instanceByName('${vm.instanceNames[vm.instanceNames.length > 1 ? 1 : 0]}');`);
+      out.push(`${pad}//   if (alt) ${riveVar}.bindViewModelInstance(alt);`);
+    }
+    out.push(`${pad}${declare} vmi = ${riveVar}.viewModelInstance;`);
+    out.push(`${pad}if (!vmi) return;`);
+
+    const usable = vm.properties.filter(p => jsAccessor(p.dataType));
+    if (usable.length > 0) {
+      out.push('');
+      out.push(`${pad}// Data properties — assign .value to drive the animation:`);
+      for (const p of usable) {
+        out.push(`${pad}${declare} ${toCamel(p.name)} = vmi.${jsAccessor(p.dataType)}('${p.name}');`);
+      }
+      const first = usable[0];
+      out.push(`${pad}// e.g.  if (${toCamel(first.name)}) ${jsHandleExample(toCamel(first.name), first.dataType)}`);
+    }
+    for (const p of vm.properties.filter(x => !jsAccessor(x.dataType))) {
+      out.push(`${pad}// '${p.name}' is a ${p.dataType} — ${vmPropJS(p, 'vmi').replace(/^\/\/ ?/, '')}`);
+    }
+  }
+  return out.join('\n');
 }
 
 function vmPropFlutter(prop: { name: string; dataType: string }, prefix = 'vmi') {
@@ -165,42 +253,32 @@ function genReact(
     ? `\n  useEffect(() => {\n    if (!rive) return;\n    const el = document.querySelector('.rive-wrap') as HTMLElement;\n    if (!el) return;\n    const ro = new ResizeObserver(() => rive.resizeDrawingSurfaceToCanvas());\n    ro.observe(el);\n    return () => ro.disconnect();\n  }, [rive]);`
     : '';
 
-  // ViewModels — one useEffect per VM
+  // ViewModels — a single effect that reads the auto-bound instance
   const vmEffects = hasVMs
-    ? viewModels.map(vm => {
-        const instLine = vm.instanceNames.length > 0
-          ? `    // Named instances: ${vm.instanceNames.map(n => `'${n}'`).join(', ')}\n    const vmi = vm?.instanceByName('${vm.instanceNames[0]}') ?? vm?.defaultInstance();`
-          : `    const vmi = vm?.defaultInstance();`;
-        const propLines = vm.properties.length > 0
-          ? '\n    if (!vmi) return;\n    rive.bindViewModelInstance(vmi);\n    // Mutate data props to drive the animation:\n' +
-            vm.properties.map(p => `    // ${vmPropJS(p, 'vmi')}`).join('\n')
-          : '\n    if (!vmi) return;\n    rive.bindViewModelInstance(vmi);';
-        return `\n  // ViewModel: '${vm.name}'\n  useEffect(() => {\n    if (!rive) return;\n    const vm = (rive as any).viewModelByName('${vm.name}');\n${instLine}${propLines}\n  }, [rive]);`;
-      }).join('\n')
+    ? `\n  // Data binding\n  useEffect(() => {\n    if (!rive) return;\n${vmBlockJS(viewModels, '    ', 'rive', 'const')}\n  }, [rive]);`
     : '';
 
   const needsUseEffect = events || responsive || hasText || hasVMs;
-  const extraImports   = needsUseEffect ? ', useEffect' : '';
-  const layoutStr = `\n    layout: new Layout({\n      fit: Fit.${fit},\n      alignment: ${ALIGN_MAP[align]},\n    }),`;
+  const layoutStr = `\n    layout: new Layout({\n      fit: ${JS_FIT_MAP[fit]},\n      alignment: ${JS_ALIGN_MAP[align]},\n    }),`;
   const smOrAnim = hasSM
     ? `\n    stateMachines: '${sm}',`
     : hasAnimOnly ? `\n    animations: '${animations[0]}',` : '';
 
   return `${specLine}
-
-import { useRive${hasInputs ? ', useStateMachineInput' : ''}${extraImports}, Layout, Fit, Alignment } from '@rive-app/react-webgl2';${events ? `\nimport { EventType } from '@rive-app/webgl2';` : ''}
+${needsUseEffect ? `\nimport { useEffect } from 'react';` : ''}
+import { useRive${hasInputs ? ', useStateMachineInput' : ''}, Layout, Fit, Alignment } from '@rive-app/react-webgl2';${events ? `\nimport { EventType } from '@rive-app/webgl2';` : ''}
 ${smNote ? `\n// ${smNote}\n` : ''}
 export default function RiveAnimation() {
   const { rive, RiveComponent } = useRive({
     src: '${info.fileName}',${ab ? `\n    artboard: '${ab}',` : ''}${smOrAnim}${layoutStr}
-    autoplay: true,
+    autoplay: true,${hasVMs ? `\n    autoBind: true,` : ''}
   });
 ${hooks ? '\n' + hooks + '\n' : ''}${textRunEffect}${eventsEffect}${responsiveEffect}${vmEffects}
+
   return (
     <div${responsive ? ' className="rive-wrap" style={{ width: \'100%\', aspectRatio: \'1\' }}' : ''}>
       <RiveComponent style={{ width: ${responsive ? "'100%'" : '400'}, height: ${responsive ? "'100%'" : '400'} }} />
-${inputUI ? '\n' + inputUI + '\n    ' : '    '}
-    </div>
+${inputUI ? '\n' + inputUI + '\n' : ''}    </div>
   );
 }`;
 }
@@ -281,9 +359,10 @@ function genReactNative(
   const vmSections = hasVMs
     ? '\n' + viewModels.map(vm => {
         const vn = toCamel(vm.name);
+        // `async: true` avoids the deprecated synchronous path that blocks the JS thread.
         const instArg = vm.instanceNames.length > 0
-          ? `{ instanceName: '${vm.instanceNames[0]}' }`
-          : '{}';
+          ? `{ instanceName: '${vm.instanceNames[0]}', async: true }`
+          : `{ async: true }`;
         const propHooks = vm.properties
           .map(p => {
             const pn = toCamel(p.name);
@@ -323,12 +402,15 @@ ${smNote ? `\n// ${smNote}\n` : ''}
 export default function RiveAnimation() {
   const { riveFile } = useRiveFile(require('./assets/${info.fileName}'));${refSetup}${inputHandlers}${vmSections}${textRunEffect}${eventsEffect}
 
+  // riveFile is null until the asset finishes loading.
+  if (!riveFile) return <View style={styles.container} />;
+
   return (
     <View style={styles.container}>
       <RiveView
         file={riveFile}${ab ? `\n        artboardName="${ab}"` : ''}${smOrAnim}
-        fit={Fit.${fit}}
-        alignment={${ALIGN_MAP[align]}}
+        fit={${JS_FIT_MAP[fit]}}
+        alignment={${JS_ALIGN_MAP[align]}}
         autoPlay${refProp}
         style={styles.rive}
       />
@@ -377,18 +459,7 @@ function genJS(
     ? `\n\n    r.on(EventType.RiveEvent, e => {\n      const { name, type, properties } = e.data ?? {};\n      console.log('Rive event:', name, '|', type, properties ?? '');\n    });`
     : '';
 
-  const vmLines = hasVMs
-    ? '\n\n' + viewModels.map(vm => {
-        const instLine = vm.instanceNames.length > 0
-          ? `    // Named instances: ${vm.instanceNames.map(n => `'${n}'`).join(', ')}\n    const ${toCamel(vm.name)}Vmi = ${toCamel(vm.name)}Vm?.instanceByName('${vm.instanceNames[0]}') ?? ${toCamel(vm.name)}Vm?.defaultInstance();`
-          : `    const ${toCamel(vm.name)}Vmi = ${toCamel(vm.name)}Vm?.defaultInstance();`;
-        const propLines = vm.properties.length > 0
-          ? `\n    if (${toCamel(vm.name)}Vmi) {\n      r.bindViewModelInstance(${toCamel(vm.name)}Vmi);\n      // Mutate data props to drive the animation:\n` +
-            vm.properties.map(p => `      // ${vmPropJS(p, `${toCamel(vm.name)}Vmi`)}`).join('\n') + '\n    }'
-          : `\n    if (${toCamel(vm.name)}Vmi) r.bindViewModelInstance(${toCamel(vm.name)}Vmi);`;
-        return `    // ViewModel: '${vm.name}'\n    const ${toCamel(vm.name)}Vm = r.viewModelByName('${vm.name}');\n${instLine}${propLines}`;
-      }).join('\n\n')
-    : '';
+  const vmLines = hasVMs ? '\n\n' + vmBlockJS(viewModels, '    ', 'r', 'const') : '';
 
   const smOrAnim = hasSM
     ? `\n  stateMachines: '${sm}',`
@@ -404,11 +475,11 @@ const canvas = document.getElementById('canvas');
 const r = new Rive({
   src: '${info.fileName}',${ab ? `\n  artboard: '${ab}',` : ''}${smOrAnim}
   layout: new Layout({
-    fit: Fit.${fit},
-    alignment: ${ALIGN_MAP[align]},
+    fit: ${JS_FIT_MAP[fit]},
+    alignment: ${JS_ALIGN_MAP[align]},
   }),
   canvas,
-  autoplay: true,
+  autoplay: true,${hasVMs ? '\n  autoBind: true,' : ''}
   onLoad: () => {${inputs.length ? `\n    const inputs = r.stateMachineInputs('${sm}');\n${inputVars}\n\n${inputUsage}` : ''}${textRunLines}${eventsStr}${vmLines}
   },
 });${responsiveStr}`;
@@ -445,16 +516,7 @@ function genHTML(
     ? `\n\n        r.on(rive.EventType.RiveEvent, function(e) {\n          var d = e.data || {};\n          console.log('Rive event:', d.name, '|', d.type, d.properties || '');\n        });`
     : '';
 
-  const vmLines = hasVMs
-    ? '\n\n' + viewModels.map(vm => {
-        const vn = toCamel(vm.name);
-        const instLine = vm.instanceNames.length > 0
-          ? `        var ${vn}Vmi = ${vn}Vm.instanceByName('${vm.instanceNames[0]}') || ${vn}Vm.defaultInstance();`
-          : `        var ${vn}Vmi = ${vn}Vm.defaultInstance();`;
-        const propLines = vm.properties.map(p => `        // ${vmPropJS(p, `${vn}Vmi`)}`).join('\n');
-        return `        // ViewModel: '${vm.name}'\n        var ${vn}Vm = r.viewModelByName('${vm.name}');\n${instLine}\n        if (${vn}Vmi) {\n          r.bindViewModelInstance(${vn}Vmi);\n          // Mutate data props to drive the animation:\n${propLines}\n        }`;
-      }).join('\n\n')
-    : '';
+  const vmLines = hasVMs ? '\n\n' + vmBlockJS(viewModels, '        ', 'r', 'var') : '';
 
   const smOrAnim = hasSM
     ? `\n      stateMachines: '${sm}',`
@@ -480,11 +542,11 @@ function genHTML(
     var r = new rive.Rive({
       src: '${info.fileName}',${ab ? `\n      artboard: '${ab}',` : ''}${smOrAnim}
       layout: new rive.Layout({
-        fit: rive.Fit.${fit},
-        alignment: rive.${ALIGN_MAP[align]},
+        fit: rive.${JS_FIT_MAP[fit]},
+        alignment: rive.${JS_ALIGN_MAP[align]},
       }),
       canvas: canvas,
-      autoplay: true,
+      autoplay: true,${hasVMs ? '\n      autoBind: true,' : ''}
       onLoad: function() {${inputs.length ? `\n        var inputs = r.stateMachineInputs('${sm}');\n${inputVars}` : ''}${textRunLines}${eventsStr}${vmLines}
       },
     });${responsiveObserver}
@@ -579,7 +641,7 @@ ${hasVMs ? '  late RiveFile riveFile;\n' : ''}
     final animation = RiveAnimation.asset(
       'assets/${info.fileName}',${ab ? `\n      artboard: '${ab}',` : ''}${hasSM ? `\n      stateMachines: const ['${sm}'],` : hasAnimOnly ? `\n      animations: const ['${animations[0]}'],` : ''}
       fit: ${FLUTTER_FIT_MAP[fit]},
-      alignment: ${FLUTTER_FIT_MAP[align] ? FLUTTER_FIT_MAP[align] : 'Alignment.center'},
+      alignment: ${FLUTTER_ALIGN_MAP[align]},
       onInit: _onInit,
     );
     return ${responsive
@@ -731,7 +793,7 @@ class MainActivity : AppCompatActivity() {
     riveView = findViewById(R.id.rive_view)
     riveView.setRiveResource(
       R.raw.${assetName},${ab ? `\n      artboardName = "${ab}",` : ''}${smOrAnim}
-      fit = Fit.${fit.toUpperCase()},
+      fit = Fit.${KOTLIN_FIT_MAP[fit]},
       alignment = Alignment.${KOTLIN_ALIGN_MAP[align]}
     )${responsiveKotlin}
 ${inputLines ? '\n' + inputLines : ''}${textRunLines}${eventsStr}${vmLines}
@@ -743,8 +805,19 @@ ${inputLines ? '\n' + inputLines : ''}${textRunLines}${eventsStr}${vmLines}
 
 function highlightLine(raw: string, lang: CodeFramework): string {
   let s = esc(raw);
-  s = s.replace(/(\/\/[^<]*)$/, '<span class="t-c">$1</span>');
-  s = s.replace(/(&#39;[^<]*?&#39;|&quot;[^<]*?&quot;)/g, '<span class="t-s">$1</span>');
+
+  // Comments and strings are wrapped first, then stashed behind placeholders.
+  // Without this the keyword pass below rewrites the `class` attribute inside
+  // the <span> tags just emitted, and the browser renders the broken markup as
+  // literal text.
+  const stash: string[] = [];
+  const keep = (html: string) => {
+    stash.push(html);
+    return `\u0000${stash.length - 1}\u0000`;
+  };
+
+  s = s.replace(/(\/\/[^<]*)$/, m => keep(`<span class="t-c">${m}</span>`));
+  s = s.replace(/(&#39;[^<]*?&#39;|&quot;[^<]*?&quot;)/g, m => keep(`<span class="t-s">${m}</span>`));
   if (lang === 'react' || lang === 'rn' || lang === 'js' || lang === 'html') {
     s = s.replace(/\b(import|export|from|const|let|var|function|return|default|new|if|else|async|await|type|class|extends)\b/g, '<span class="t-k">$1</span>');
     s = s.replace(/\b(useRive|useRiveFile|useStateMachineInput|useViewModelInstance|useRiveNumber|useRiveBoolean|useRiveString|useRiveTrigger|useRiveColor|useRiveEnum|useEffect|useCallback|RiveView|RiveComponent|Rive|EventType|useState|useRef|Layout|Fit|Alignment|StyleSheet|View)\b/g, '<span class="t-n">$1</span>');
@@ -758,8 +831,11 @@ function highlightLine(raw: string, lang: CodeFramework): string {
     s = s.replace(/\b(import|class|override|fun|val|var|private|lateinit|super|object|true|false|null|return|if|else|let)\b/g, '<span class="t-k">$1</span>');
     s = s.replace(/\b(AppCompatActivity|RiveAnimationView|Bundle|Log|RiveFileController|PlayableInstance)\b/g, '<span class="t-n">$1</span>');
   }
-  s = s.replace(/(?<![&#;\w])(\d+(?:\.\d+)?f?)(?!\w)/g, '<span class="t-n">$1</span>');
-  return s;
+  // The \u0000 sentinel is excluded so the stash placeholders' own indices are
+  // not read as numeric literals — that would split a placeholder apart before
+  // it can be restored.
+  s = s.replace(/(?<![&#;\w\u0000])(\d+(?:\.\d+)?f?)(?![\w\u0000])/g, '<span class="t-n">$1</span>');
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => stash[Number(i)]);
 }
 
 function CodeBlock({ code, lang }: { code: string; lang: CodeFramework }) {
