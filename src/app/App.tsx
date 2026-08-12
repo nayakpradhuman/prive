@@ -5,11 +5,12 @@ import { UploadZone } from './components/UploadZone';
 import { PreviewStage } from './components/PreviewStage';
 import { ControlsCard } from './components/ControlsCard';
 import { CodeCard } from './components/CodeCard';
+import { CompressCard } from './components/CompressCard';
 import { DiscussionPanel } from './components/DiscussionPanel';
 import { ShareModal } from './components/ShareModal';
 import { useCollabSession } from './hooks/useCollabSession';
 import { Select } from './components/Select';
-type AppTab = 'preview' | 'code';
+type AppTab = 'preview' | 'code' | 'compress';
 
 const FIT_OPTS: { value: RiveFit; label: string }[] = [
   { value: 'contain',   label: 'Contain'    },
@@ -295,6 +296,9 @@ export default function App() {
               <button className="prive-tab" data-on={tab === 'code' ? '1' : '0'} onClick={() => setTab('code')}>
                 Code
               </button>
+              <button className="prive-tab" data-on={tab === 'compress' ? '1' : '0'} onClick={() => setTab('compress')}>
+                Compress
+              </button>
               {riveInfo && (
                 <div className="prive-tabs-stats">
                   <span>{riveInfo.artboards.length} artboard{riveInfo.artboards.length !== 1 ? 's' : ''}</span>
@@ -392,6 +396,11 @@ export default function App() {
                       )}
                     </div>
                   </>
+                )}
+
+                {/* ── Compress tab ── */}
+                {tab === 'compress' && riveInfo && riveInstance && buffer && (
+                  <CompressCard info={riveInfo} rive={riveInstance} buffer={buffer} />
                 )}
 
                 {/* ── Code tab ── */}
