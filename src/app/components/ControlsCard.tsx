@@ -100,12 +100,16 @@ interface Props {
   resetKey?: number;
   onArtboardChange: (ab: string) => void;
   onSMChange: (sm: string) => void;
+  /** A text run confirmed present in this artboard by the probe below. */
+  onTextRunFound: (artboard: string, name: string) => void;
 }
 
-export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing, resetKey = 0, onArtboardChange, onSMChange }: Props) {
+export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing, resetKey = 0, onArtboardChange, onSMChange, onTextRunFound }: Props) {
   const [boolVals, setBoolVals] = useState<Record<string, boolean>>({});
   const [numVals, setNumVals] = useState<Record<string, number>>({});
   const [textVals, setTextVals] = useState<Record<string, string>>({});
+  const [runProbe, setRunProbe] = useState('');
+  const [runMiss, setRunMiss] = useState<string | null>(null);
   const [firedEvents, setFiredEvents] = useState<FiredEvent[]>([]);
   const counterRef = useRef(0);
 
@@ -168,9 +172,32 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing
     rive.stateMachineInputs(selectedSM)?.find(i => i.name === name)?.fire();
   };
 
+  // No Rive web runtime can list an artboard's text runs — `rive.contents` reports only
+  // animations and state machines, and the API is lookup-by-name only. So the list starts
+  // empty and the user names a run to check it. A run is only queryable at all if it was
+  // renamed in the Rive editor, which is the usual reason a lookup misses.
+  const probeTextRun = () => {
+    const name = runProbe.trim();
+    if (!name) return;
+    if (textRuns.includes(name)) { setRunProbe(''); setRunMiss(null); return; }
+    // A run holding an empty string is still a hit, so test the type, not truthiness.
+    // getTextRunValue returns undefined for an absent run (and console.warns).
+    let val: unknown;
+    try { val = (rive as any).getTextRunValue?.(name); } catch { val = undefined; }
+    if (typeof val === 'string') {
+      onTextRunFound(selectedArtboard, name);
+      setRunProbe('');
+      setRunMiss(null);
+    } else {
+      setRunMiss(name);
+    }
+  };
+
   const setTextRun = (runName: string, val: string) => {
     setTextVals(v => ({ ...v, [runName]: val }));
-    try { (rive as any).setTextRunValue(runName, val, selectedArtboard || undefined); } catch {}
+    // (name, value) only — the runtime takes no artboard argument, and `rive` is already
+    // the instance for the selected artboard.
+    try { (rive as any).setTextRunValue(runName, val); } catch {}
   };
 
   // ── ViewModel binding ────────────────────────────────────────────
@@ -482,11 +509,12 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing
         )}
 
         {/* ── Text Runs ── */}
-        {textRuns.length > 0 && (
-          <Section label="Text Runs" defaultOpen={false}>
+        {/* Always rendered: the list can only be filled by probing, so hiding the section
+            when it is empty would make discovery impossible. */}
+        <Section label="Text Runs" sub={textRuns.length ? String(textRuns.length) : undefined} defaultOpen={false}>
             <div className="insp-prop-list">
               {textRuns.map(runName => {
-                const val = textVals[runName] ?? ((rive as any).getTextRunValue?.(runName, selectedArtboard || undefined) ?? '');
+                const val = textVals[runName] ?? ((rive as any).getTextRunValue?.(runName) ?? '');
                 return (
                   <div key={runName} className="insp-row insp-row-text">
                     <span className="insp-prop-name">{runName}</span>
@@ -500,9 +528,31 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing
                   </div>
                 );
               })}
+
+              <div className="insp-row insp-row-text">
+                <input
+                  className="insp-text-input"
+                  type="text"
+                  value={runProbe}
+                  placeholder="text run name…"
+                  onChange={e => { setRunProbe(e.target.value); setRunMiss(null); }}
+                  onKeyDown={e => { if (e.key === 'Enter') probeTextRun(); }}
+                />
+                <button className="ev-clear-btn" onClick={probeTextRun} disabled={!runProbe.trim()}>check</button>
+              </div>
+              {runMiss !== null ? (
+                <span className="run-probe-note run-probe-miss">
+                  No run named "{runMiss}" in this artboard. A run is only queryable if it was
+                  renamed in the Rive editor.
+                </span>
+              ) : (
+                <span className="run-probe-note">
+                  Rive cannot list text runs — name one to check it. Hits are added here and to
+                  the generated code.
+                </span>
+              )}
             </div>
-          </Section>
-        )}
+        </Section>
 
         {/* ── Data (ViewModel) ── */}
         {vmRoot && (
@@ -583,7 +633,7 @@ export function ControlsCard({ info, rive, selectedArtboard, selectedSM, playing
 
         {/* Empty state */}
         {artboardSMs.length === 0 && animations.length === 0 && textRuns.length === 0 && !vmRoot && (
-          <span className="empty-label" style={{ padding: '16px 14px', display: 'block' }}>Nothing to control in this artboard.</span>
+          <span className="empty-label" style={{ padding: '16px 14px', display: 'block' }}>No state machines, animations or data in this artboard.</span>
         )}
       </div>
     </div>

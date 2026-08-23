@@ -543,8 +543,21 @@ export async function buildReport(
   };
 }
 
-/** Every character the file itself renders: data-binding strings and text runs. */
-export function collectUsedCodepoints(rive: any): Set<number> {
+/**
+ * Characters the file renders: data-binding strings, plus any text runs whose names the
+ * caller already knows.
+ *
+ * Text run names cannot be enumerated — no Rive web runtime populates `ab.textRuns`
+ * (checked 2.37.8 and 2.40.1) and the only access is lookup by name — so runs reach this
+ * set only via `knownTextRuns`, which the Text Runs probe in ControlsCard fills in.
+ * Two consequences worth knowing before trusting the report: names are resolved against
+ * `rive`'s own artboard, so a name found on a different artboard contributes nothing; and
+ * any run nobody has named yet is still missing, which overstates the estimated savings and
+ * would blank that text if a subset were built from this set.
+ */
+export function collectUsedCodepoints(
+  rive: any, knownTextRuns?: Record<string, string[]>,
+): Set<number> {
   const used = new Set<number>();
   const add = (s: unknown) => {
     for (const ch of String(s ?? '')) {
@@ -566,12 +579,10 @@ export function collectUsedCodepoints(rive: any): Set<number> {
     }
   } catch { /* partial coverage still beats none */ }
   try {
-    for (const ab of rive.contents?.artboards ?? []) {
-      for (const t of (ab as any).textRuns ?? []) {
-        const name = t?.name ?? t;
-        if (typeof name === 'string') add(rive.getTextRunValue?.(name, ab.name));
-      }
-    }
+    const names = new Set<string>();
+    for (const list of Object.values(knownTextRuns ?? {})) for (const n of list) names.add(n);
+    // A name from another artboard just misses here — getTextRunValue returns undefined.
+    for (const name of names) add(rive.getTextRunValue?.(name));
   } catch { /* text runs are optional */ }
   return used;
 }

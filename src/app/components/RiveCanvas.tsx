@@ -77,12 +77,18 @@ export function RiveCanvas({ buffer, artboard, stateMachine, align = 'mc', fit =
         for (const ab of allArtboards) {
           stateMachinesByArtboard[ab.name] = (ab.stateMachines ?? []).map((sm) => sm.name);
           animationsByArtboard[ab.name] = ab.animations ?? [];
+          // Events and text runs are read defensively and always come back empty:
+          // `rive.contents` reports only name/animations/stateMachines. Checked against
+          // @rive-app/webgl2 2.37.8 and 2.40.1 (latest) — the string "textRuns" appears
+          // nowhere in either package, so this was never an API, not version drift. The
+          // only text-run access is by name (textRun / getTextRunValue). Don't build on
+          // these lists without first enumerating runs from the .riv itself.
           // 131 = RiveEventType.OpenUrl in the Rive runtime
-          eventsByArtboard[ab.name] = (ab.events ?? []).map((e: any) => ({
+          const rawEvents: any[] = (ab as any).events ?? [];
+          eventsByArtboard[ab.name] = rawEvents.map((e: any) => ({
             name: e.name,
             type: (e.type === 131 ? 'openUrl' : 'general') as RiveEventInfo['type'],
           }));
-          // Text runs: available in runtime >= 2.x via ab.textRuns
           const rawRuns: any[] = (ab as any).textRuns ?? [];
           textRunsByArtboard[ab.name] = rawRuns.map((t: any) => t.name ?? t).filter(Boolean);
 

@@ -261,6 +261,8 @@ button { font-family:inherit; cursor:pointer; }
 }
 .insp-text-input:focus { border-bottom-color:var(--acc); }
 .insp-text-input::placeholder { color:var(--fg-3); font-style:italic; }
+.run-probe-note { display:block; padding:6px 4px 2px; font-size:11px; line-height:1.45; color:var(--fg-3); }
+.run-probe-miss { color:var(--ck); }
 
 
 /* Tabs (kept for backwards compat, unused now) */

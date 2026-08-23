@@ -76,7 +76,7 @@ export function CompressCard({ info, rive, buffer }: Props) {
             return false;                 // let the runtime load it as usual
           },
           onLoad: () => {
-            const cps = collectUsedCodepoints(probe);
+            const cps = collectUsedCodepoints(probe, info.textRunsByArtboard);
             resolve(cps);
             try { probe.cleanup(); } catch {}
           },
@@ -90,7 +90,7 @@ export function CompressCard({ info, rive, buffer }: Props) {
       setError(e instanceof Error ? e.message : String(e));
       setStatus('error');
     }
-  }, [buffer, info.fileName]);
+  }, [buffer, info.fileName, info.textRunsByArtboard]);
 
   useEffect(() => { setReport(null); setStatus('idle'); }, [buffer]);
 

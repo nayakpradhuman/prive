@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect } from 'react';
+import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { Rive } from '@rive-app/webgl2';
 import { RiveFileInfo, RiveInputInfo, DiscussionThread, BgMode, Align, RiveFit } from './types';
 import { UploadZone } from './components/UploadZone';
@@ -29,6 +29,10 @@ export default function App() {
   const [prevFile, setPrevFile] = useState<File | null>(null);
   const [prevBuffer, setPrevBuffer] = useState<ArrayBuffer | null>(null);
   const [riveInfo, setRiveInfo] = useState<RiveFileInfo | null>(null);
+  // Text runs the user has found by name via the Text Runs probe, keyed by artboard.
+  // Held here rather than in riveInfo because RiveCanvas re-extracts info on every
+  // artboard switch, which would otherwise discard them.
+  const [foundRuns, setFoundRuns] = useState<Record<string, string[]>>({});
   const [riveInstance, setRiveInstance] = useState<Rive | null>(null);
   const [selectedArtboard, setSelectedArtboard] = useState('');
   const [selectedSM, setSelectedSM] = useState('');
@@ -99,9 +103,18 @@ export default function App() {
     setRiveInstance(null);
     setSelectedArtboard('');
     setSelectedSM('');
+    setFoundRuns({});
     setDiscussions([]);
     setTab('preview');
     setPlaying(true);
+  }, []);
+
+  const handleTextRunFound = useCallback((artboard: string, name: string) => {
+    setFoundRuns(prev => {
+      const cur = prev[artboard] ?? [];
+      if (cur.includes(name)) return prev;
+      return { ...prev, [artboard]: [...cur, name] };
+    });
   }, []);
 
   const handleInfoExtracted = useCallback((info: Omit<RiveFileInfo, 'fileName' | 'fileSize'>) => {
@@ -116,6 +129,18 @@ export default function App() {
       setSelectedSM(firstSM);
     }
   }, []);
+
+  // What every consumer sees: extracted info with the probed text runs folded in, so the
+  // controls, the generated snippets and the compress analysis all work from one list.
+  const info = useMemo(() => {
+    if (!riveInfo) return null;
+    if (Object.keys(foundRuns).length === 0) return riveInfo;
+    const merged: Record<string, string[]> = { ...riveInfo.textRunsByArtboard };
+    for (const [ab, names] of Object.entries(foundRuns)) {
+      merged[ab] = [...new Set([...(merged[ab] ?? []), ...names])];
+    }
+    return { ...riveInfo, textRunsByArtboard: merged };
+  }, [riveInfo, foundRuns]);
 
   const handleArtboardChange = (ab: string) => {
     setSelectedArtboard(ab);
@@ -382,9 +407,9 @@ export default function App() {
                         />
                       </div>
 
-                      {riveInfo && riveInstance && (
+                      {info && riveInstance && (
                         <ControlsCard
-                          info={riveInfo}
+                          info={info}
                           rive={riveInstance}
                           selectedArtboard={selectedArtboard}
                           selectedSM={selectedSM}
@@ -392,6 +417,7 @@ export default function App() {
                           resetKey={resetKey}
                           onArtboardChange={handleArtboardChange}
                           onSMChange={setSelectedSM}
+                          onTextRunFound={handleTextRunFound}
                         />
                       )}
                     </div>
@@ -399,14 +425,14 @@ export default function App() {
                 )}
 
                 {/* ── Compress tab ── */}
-                {tab === 'compress' && riveInfo && riveInstance && buffer && (
-                  <CompressCard info={riveInfo} rive={riveInstance} buffer={buffer} />
+                {tab === 'compress' && info && riveInstance && buffer && (
+                  <CompressCard info={info} rive={riveInstance} buffer={buffer} />
                 )}
 
                 {/* ── Code tab ── */}
-                {tab === 'code' && riveInfo && (
+                {tab === 'code' && info && (
                   <CodeCard
-                    info={riveInfo}
+                    info={info}
                     selectedArtboard={selectedArtboard}
                     selectedSM={selectedSM}
                     threads={discussions}
